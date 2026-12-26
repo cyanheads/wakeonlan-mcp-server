@@ -41,12 +41,15 @@ const MAC_REJECTIONS: Record<MacRejection, string> = {
 
 const HOSTNAME_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
-/** IPv4 or IPv6 literal, or a DNS hostname of dot-separated `[A-Za-z0-9-]` labels. */
+/** Reject numeric endings per the URL Standard, since resolvers disagree on legacy IPv4 forms. */
 function isValidAddress(value: string): boolean {
   if (isIP(value) !== 0) return true;
   const name = value.endsWith('.') ? value.slice(0, -1) : value;
+  if (!name || name.length > 253) return false;
+  const last = name.slice(name.lastIndexOf('.') + 1);
   return (
-    name.length > 0 && name.length <= 253 && name.split('.').every((l) => HOSTNAME_LABEL.test(l))
+    !/^(?:[0-9]+|0[xX][0-9a-fA-F]*)$/.test(last) &&
+    name.split('.').every((label) => HOSTNAME_LABEL.test(label))
   );
 }
 
@@ -81,7 +84,7 @@ const HostProfileSchema = z.strictObject({
       .string()
       .refine(
         isValidAddress,
-        'must be an IPv4 or IPv6 literal, or a DNS hostname (dot-separated labels of letters, digits, and inner hyphens, 253 characters at most)',
+        'use an IPv4 address (four decimal octets from 0 to 255 without leading zeros), an IPv6 literal, or a DNS hostname (letters, digits and inner hyphens, up to 253 characters, no decimal or 0x hexadecimal final label)',
       )
       .optional(),
   ),

@@ -226,6 +226,11 @@ describe('loadHostsConfig — profile fields', () => {
     ['a hostname', 'nas.home.arpa'],
     ['a hostname with a trailing dot', 'nas.home.arpa.'],
     ['a single label', 'nas'],
+    ['a numeric prefix', '10gbe.lan'],
+    ['a numeric subdomain', '192.168.1.5.nip.io'],
+    ['an alphanumeric suffix', 'nas-01'],
+    ['a non-hex name', 'nas.0xroom.'],
+    ['an IPv4-mapped IPv6 literal', '::ffff:192.0.2.5'],
     ['a 63-character label', `${'a'.repeat(63)}.home.arpa`],
     ['a 253-character name', labels(63, 63, 63, 61)],
   ])('accepts %s as the address', async (_label, address) => {
@@ -345,6 +350,33 @@ describe('loadHostsConfig — startup ConfigurationErrors', () => {
   /** A loadable "nas" profile, and one addressed by hostname, before the bad field lands. */
   const nas = { alias: 'nas', mac: MAC, address: '192.0.2.5' };
   const byName = { alias: 'nas', mac: MAC, broadcast: '192.0.2.255' };
+
+  it.each([
+    '192.168.001.050',
+    '192.168.1.256',
+    '127.1',
+    '2130706433',
+    '0x7F000001',
+    '0x7f.0.0.1',
+    '1.2.3.4.',
+    'box.123.',
+    'box.0x',
+    'box.0XfF.',
+    'box.09',
+  ])(
+    'rejects a numeric ending in %s before resolving a hostname or requiring a broadcast',
+    async (address) => {
+      const fs = fakeFs({ [HOSTS_PATH]: JSON.stringify([valid, { ...byName, address }]) });
+      for (const config of [
+        { hostsFile: HOSTS_PATH },
+        { hostsJson: JSON.stringify([valid, { ...nas, address }]) },
+      ]) {
+        const error = await configurationFailure(loadHostsConfig(config, fs.deps));
+        expect(error.message).toContain('entry 2 of 2 (alias "nas"), field "address"');
+        expect(error.message).toMatch(/four decimal octets.*0.*255.*without leading zeros/);
+      }
+    },
+  );
 
   /** [label, entry, the field the error must name — none when the entry is not an object]. */
   const INVALID_ENTRIES: ReadonlyArray<readonly [string, unknown, string | undefined]> = [
