@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-25 · ⚠️ Breaking
+
+wol_check_host can now wait for a slow boot without sending more magic packets. Host profiles reject ambiguous numeric addresses, and overlapping networks use the longest matching prefix.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-21
 
 wol_wake_host runs a last probe when wait_for_s ends, so short windows no longer return not_reachable before the port can answer, and aliases in content[] render as code spans that read back exactly. Moves to mcp-ts-core 0.13.22.

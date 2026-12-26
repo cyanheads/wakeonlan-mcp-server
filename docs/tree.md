@@ -1,6 +1,6 @@
 # wakeonlan-mcp-server - Directory Structure
 
-Generated on: 2026-11-22 04:40:05
+Generated on: 2026-12-26 00:06:57
 
 ```text
 wakeonlan-mcp-server/
@@ -26,6 +26,7 @@ wakeonlan-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -152,7 +153,8 @@ wakeonlan-mcp-server/
 │   │       │   └── wake-host.tool.ts
 │   │       ├── host-alias.ts
 │   │       ├── reference-topics.ts
-│   │       └── text.ts
+│   │       ├── text.ts
+│   │       └── wait-for-s.ts
 │   ├── services/
 │   │   ├── hosts/
 │   │   │   ├── host-registry.ts
@@ -223,6 +225,7 @@ wakeonlan-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
