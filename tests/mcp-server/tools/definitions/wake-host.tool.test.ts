@@ -204,7 +204,7 @@ describe('wol_wake_host — result states on both surfaces', () => {
     expect(structured).toMatchObject({
       state: 'not_reachable',
       probe: { attempts: 4, last_outcome: 'no_answer' },
-      elapsed_ms: PROBE_TIMEOUT_MS + 5000 + PROBE_TIMEOUT_MS,
+      elapsed_ms: 9000,
     });
     expect(structured).not.toHaveProperty('time_to_answer_ms');
     const guidance = String((structured as { guidance?: string }).guidance);
@@ -217,7 +217,7 @@ describe('wol_wake_host — result states on both surfaces', () => {
     expect(text).toContain(`> ${guidance}`);
   });
 
-  it('not_reachable (refused): guidance says the machine is on and nothing listens on the port', async () => {
+  it('not_reachable (refused): guidance identifies a rejected connection', async () => {
     const { structured } = await wake(
       { alias: 'nas', wait_for_s: 5 },
       { tcp: { 'nas.home.arpa': ['refused'] } },
@@ -377,13 +377,13 @@ describe('wol_wake_host — the closing probe when the window ends', () => {
     expect(text).toContain('3 attempts, last outcome refused');
   });
 
-  it('states the closing probe and the wait_for_s + 3 s bound in the tool, wait_for_s, and state descriptions', () => {
+  it('states the closing probe and the wait_for_s + 4 s budget in the tool, wait_for_s, and state descriptions', () => {
     const wait = wolWakeHost.input.shape.wait_for_s.description ?? '';
     expect(wolWakeHost.description).toContain('with one last probe when it elapses');
-    expect(wolWakeHost.description).toContain('returns within wait_for_s + 3 seconds');
+    expect(wolWakeHost.description).toContain('budget is wait_for_s + 4 seconds');
     expect(wait).toContain('A last probe runs when the window ends');
-    expect(wait).toContain('returns within wait_for_s + 3 seconds');
-    expect(wait).toContain('at most 58 seconds');
+    expect(wait).toContain('budget is wait_for_s + 4 seconds');
+    expect(wait).toContain('at most 59 seconds');
     expect(wait).toContain('60-second request timeout');
     expect(wolWakeHost.output.shape.state.description).toContain(
       'no probe connected, the one at the end of the window included',
@@ -393,9 +393,7 @@ describe('wol_wake_host — the closing probe when the window ends', () => {
   it('describes time_to_answer_ms running past wait_for_s when the last poll connected', () => {
     const description = wolWakeHost.output.shape.time_to_answer_ms.description ?? '';
     expect(description).toContain('once more when the window ends');
-    expect(description).toContain(
-      `runs past wait_for_s by up to ${PROBE_TIMEOUT_MS / 1000} seconds`,
-    );
+    expect(description).toContain('runs past wait_for_s by up to 2.5 seconds');
   });
 });
 
@@ -524,6 +522,52 @@ describe('wol_wake_host — unknown_host', () => {
 });
 
 describe('wol_wake_host — off_segment', () => {
+  it('explains a wrong broadcast on an attached subnet without probing or sending', async () => {
+    await installHosts([
+      { ...PROFILES.gpuBox, address: '192.168.0.50', broadcast: '192.168.0.255' },
+    ]);
+    const { result, fakes, text } = await wake(
+      { alias: 'GPU-BOX' },
+      {
+        interfaces: {
+          vpn: [v4('192.168.5.1', '255.255.0.0', '192.168.5.1/16')],
+          eth0: [v4('192.168.0.10', '255.255.254.0', '192.168.0.10/23')],
+        },
+      },
+    );
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringMatching(/eth0.*192\.168\.1\.255/),
+      data: {
+        reason: 'off_segment',
+        broadcast: '192.168.0.255',
+        expected_broadcast: '192.168.1.255',
+        recovery: { hint: expect.stringMatching(/remove.*restart.*VPN/i) },
+      },
+    });
+    expect(text).toContain('192.168.1.255');
+    expect(text).toMatch(/remove.*restart.*VPN/i);
+    expect(text).not.toContain('has no network interface');
+    expect(fakes.udp.sockets).toHaveLength(0);
+    expect(fakes.tcp.connects).toHaveLength(0);
+  });
+
+  it.each([PROFILES.lab, PROFILES.v6Box, PROFILES.printer, PROFILES.cabin])(
+    'does not guess a replacement broadcast for $alias without a matching IPv4 subnet',
+    async (profile) => {
+      await installHosts([{ ...profile, broadcast: '203.0.113.255' }]);
+      const { result, fakes } = await wake({ alias: profile.alias });
+      const { data } = errorOf(result);
+      expect(data).toMatchObject({
+        reason: 'off_segment',
+        recovery: { hint: recoveryFor('off_segment') },
+      });
+      expect(data).not.toHaveProperty('expected_broadcast');
+      expect(fakes.udp.sockets).toHaveLength(0);
+      expect(fakes.tcp.connects).toHaveLength(0);
+    },
+  );
+
   it('refuses a host whose broadcast cannot be derived, naming the address and the subnets compared', async () => {
     const { result, fakes } = await wake({ alias: 'cabin-pc' });
     const error = errorOf(result);
@@ -829,6 +873,21 @@ describe('wol_wake_host — wake_in_progress', () => {
     await first;
   });
 
+  it('runs two waiting checks during a wake, keeping only one packet train', async () => {
+    const fakes = installLanFakes();
+    const [wake, first, second] = await Promise.all([
+      startWake({ alias: 'nas' }),
+      runToolContract(wolCheckHost, { alias: 'NAS', wait_for_s: 3 }),
+      runToolContract(wolCheckHost, { alias: 'nas', wait_for_s: ' 055 ' }),
+    ]);
+    expect(wake).toMatchObject({ state: 'not_reachable', elapsed_ms: 34000 });
+    expect(first.structuredContent).toMatchObject({ attempts: 3, elapsed_ms: 5500 });
+    expect(second.structuredContent).toMatchObject({ attempts: 29, elapsed_ms: 57500 });
+    expect(fakes.udp.only.sends).toHaveLength(3);
+    expect(fakes.tcp.connects.every((c) => c.socket.destroyed)).toBe(true);
+    expect(fakes.clock.pending).toBe(0);
+  });
+
   it('frees the host once a wake returns', async () => {
     installLanFakes({ tcp: { '192.0.2.50': ['open'] } });
     await startWake({ alias: 'gpu-box' });
@@ -878,7 +937,7 @@ describe('wol_wake_host — wake_in_progress', () => {
     expect(first).toMatchObject({
       state: 'not_reachable',
       probe: { attempts: 3, last_outcome: 'no_answer' },
-      elapsed_ms: PROBE_TIMEOUT_MS + 3000 + PROBE_TIMEOUT_MS,
+      elapsed_ms: 7000,
     });
     expect(await duringWindow).toBe('wake_in_progress');
     expect(await duringClosingProbe).toBe('wake_in_progress');

@@ -12,7 +12,6 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { wolCheckHost } from '@/mcp-server/tools/definitions/check-host.tool.js';
 import { NO_PROFILES_HINT } from '@/mcp-server/tools/host-alias.js';
 import { refusedGuidance } from '@/mcp-server/tools/text.js';
-import { PROBE_TIMEOUT_MS } from '@/services/lan/lan-service.js';
 import {
   blocksText,
   contentText,
@@ -61,6 +60,52 @@ beforeEach(async () => {
 });
 
 describe('wol_check_host — outcomes on both surfaces', () => {
+  it('stops on open, reporting only the last latency and no stale code', async () => {
+    const { structured, text, fakes } = await check(
+      { alias: 'NAS', wait_for_s: ' 055 ' },
+      { tcp: { 'nas.home.arpa': ['unreachable', 'refused', 'silent', 'open'] } },
+    );
+    expect(structured).toEqual({
+      alias: 'nas',
+      address: 'nas.home.arpa',
+      check_port: 445,
+      attempts: 4,
+      elapsed_ms: 6004,
+      outcome: 'open',
+      reachable: true,
+      latency_ms: 4,
+    });
+    expect(text).toContain('Attempts:** 4');
+    expect(text).toContain('Elapsed:** 6004 ms');
+    expect(text).toContain('Latency:** 4 ms');
+    expect(text).not.toContain('EHOSTUNREACH');
+    expect(fakes.udp.sockets).toHaveLength(0);
+  });
+
+  it('connects on a closing probe after a short wait', async () => {
+    const { structured, text } = await check(
+      { alias: 'gpu-box', wait_for_s: 1 },
+      { tcp: { '192.0.2.50': ['refused', { kind: 'open', afterMs: 2400 }] } },
+    );
+    expect(structured).toMatchObject({
+      attempts: 2,
+      elapsed_ms: 3400,
+      latency_ms: 2400,
+      outcome: 'open',
+    });
+    expect(text).toContain('3400 ms');
+  });
+  it('makes one TCP attempt without UDP and never reports raw resolver errors', async () => {
+    const { result, fakes, structured } = await check(
+      { alias: 'nas' },
+      { tcpFallback: { kind: 'error', error: coded('ENOTFOUND', 'private resolver message') } },
+    );
+    expect(structured).toMatchObject({ outcome: 'no_answer', reachable: false });
+    expect(JSON.stringify(result)).not.toContain('private resolver message');
+    expect(fakes.tcp.connects).toHaveLength(1);
+    expect(fakes.udp.sockets).toHaveLength(0);
+  });
+
   it('open: reachable, with latency', async () => {
     const { structured, text, fakes } = await check(
       { alias: 'gpu-box' },
@@ -73,6 +118,8 @@ describe('wol_check_host — outcomes on both surfaces', () => {
       reachable: true,
       outcome: 'open',
       latency_ms: LATENCY.open,
+      attempts: 1,
+      elapsed_ms: 4,
     });
     expect(structured).not.toHaveProperty('port');
     expect(fakes.tcp.connects.map((c) => `${c.host}:${c.port}`)).toEqual(['192.0.2.50:22']);
@@ -95,13 +142,15 @@ describe('wol_check_host — outcomes on both surfaces', () => {
       reachable: false,
       outcome: 'refused',
       latency_ms: LATENCY.refused,
+      attempts: 1,
+      elapsed_ms: 2,
       guidance: refusedGuidance('nas.home.arpa', 445),
     });
     expect(text).toContain('nas.home.arpa:445');
     expect(text).toContain(`> ${refusedGuidance('nas.home.arpa', 445)}`);
   });
 
-  it('silent: no_answer after the 1.5 s timeout, with no latency and wake guidance', async () => {
+  it('silent: no_answer after the 2.5 s timeout, with no latency and wake guidance', async () => {
     const { structured, fakes } = await check(
       { alias: 'gpu-box' },
       { tcp: { '192.0.2.50': ['silent'] } },
@@ -115,7 +164,8 @@ describe('wol_check_host — outcomes on both surfaces', () => {
     const guidance = String((structured as { guidance?: string }).guidance);
     expect(guidance).toContain('192.0.2.50:22');
     expect(guidance).toContain('wol_wake_host');
-    expect(fakes.clock.now() - 50_000).toBe(PROBE_TIMEOUT_MS);
+    expect(guidance).toContain('wol_check_host');
+    expect(fakes.clock.now() - 50_000).toBe(2500);
     expect(fakes.tcp.connects[0]?.socket.destroyCount).toBe(1);
   });
 
@@ -193,6 +243,11 @@ describe('wol_check_host — outcomes on both surfaces', () => {
 });
 
 describe('wol_check_host — input', () => {
+  it('warns that a TCP check can trigger a wake even though it sends no magic packet', () => {
+    expect(wolCheckHost.description).toContain('no magic packet');
+    expect(wolCheckHost.description).toContain('can wake');
+  });
+
   it.each(['', 'gpu box', '-gpu', 'a'.repeat(65), 'gpu\r\nbox'])(
     'rejects the malformed alias %j as InvalidParams without probing',
     async (alias) => {
@@ -203,7 +258,7 @@ describe('wol_check_host — input', () => {
   );
 
   it('takes no port input and rejects one, so it cannot probe an arbitrary port', () => {
-    expect(Object.keys(wolCheckHost.input.shape)).toEqual(['alias']);
+    expect(Object.keys(wolCheckHost.input.shape)).toEqual(['alias', 'wait_for_s']);
     expect(wolCheckHost.input.safeParse({ alias: 'gpu-box', port: 3389 }).success).toBe(false);
   });
 
@@ -225,6 +280,27 @@ describe('wol_check_host — input', () => {
 });
 
 describe('wol_check_host — errors', () => {
+  it.each([
+    [1700, 1],
+    [2200, 2],
+    [5000, 3],
+  ])('cancels a wait or active socket at %d ms', async (at, attempts) => {
+    const fakes = installLanFakes();
+    const controller = new AbortController();
+    fakes.clock.schedule(at, () => controller.abort());
+    const result = await runToolContract(
+      wolCheckHost,
+      { alias: 'nas', wait_for_s: 3 },
+      { context: { signal: controller.signal } },
+    );
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(contentText(result)).toMatch(/cancel|abort/i);
+    expect(fakes.tcp.connects).toHaveLength(attempts);
+    expect(fakes.tcp.connects.every((c) => c.socket.destroyCount === 1)).toBe(true);
+    expect(fakes.clock.pending).toBe(0);
+    expect(fakes.udp.sockets).toHaveLength(0);
+  });
+
   it('unknown_host: lists the configured aliases with the contract recovery', async () => {
     const { result, fakes } = await check({ alias: 'nope' });
     expect(errorOf(result)).toMatchObject({
@@ -348,6 +424,8 @@ describe('wol_check_host — format()', () => {
       reachable: false,
       outcome: 'refused',
       latency_ms: 12,
+      attempts: 3,
+      elapsed_ms: 4012,
       guidance: 'Line one.\nLine two.',
     });
     for (const value of ['## `nas`: refused', 'nas.home.arpa:445', 'no', '12 ms']) {
@@ -375,6 +453,8 @@ describe('wol_check_host — format()', () => {
       reachable: true,
       outcome: 'open',
       latency_ms: 3,
+      attempts: 1,
+      elapsed_ms: 3,
     };
     expect(render(output)).toContain('yes');
   });

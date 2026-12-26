@@ -6,15 +6,24 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createMockContext, toolContractSuite } from '@cyanheads/mcp-ts-core/testing/vitest';
-import { afterEach, beforeEach, describe, expect } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { wolCheckHost } from '@/mcp-server/tools/definitions/check-host.tool.js';
 import { wolListHosts } from '@/mcp-server/tools/definitions/list-hosts.tool.js';
 import { wolListReference } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { wolWakeHost } from '@/mcp-server/tools/definitions/wake-host.tool.js';
 import { initLanService } from '@/services/lan/lan-service.js';
 import type { Clock } from '@/services/lan/types.js';
-import { contentText, installHosts, installNoHosts, PROFILES } from '../helpers/fixtures.js';
+import {
+  contentText,
+  errorOf,
+  installHosts,
+  installNoHosts,
+  PROFILES,
+  parseMarkdown,
+  structuredOf,
+} from '../helpers/fixtures.js';
 import { coded, createLanFakes, installLanFakes, type TcpBehavior } from '../helpers/lan-fakes.js';
 
 /** Per-host probe scripts: each alias lands in a different result state. */
@@ -34,6 +43,134 @@ const aborted = () => {
 beforeEach(async () => {
   await installHosts(Object.values(PROFILES));
   installLanFakes({ tcp: TCP });
+});
+
+it('qualifies recovery when a host has neither an address nor a matching broadcast', async () => {
+  await installHosts([{ ...PROFILES.printer, broadcast: '203.0.113.255' }]);
+  const input = { alias: 'printer' };
+  const wake = await runToolContract(wolWakeHost, input);
+  const check = await runToolContract(wolCheckHost, input);
+  for (const [result, reason, qualifier] of [
+    [wake, 'off_segment', 'if the profile has an address'],
+    [check, 'no_address', 'if the broadcast matches'],
+  ] as const) {
+    expect(errorOf(result).data).toMatchObject({
+      reason,
+      recovery: { hint: expect.stringContaining(qualifier) },
+    });
+    expect(contentText(result)).toContain(qualifier);
+  }
+});
+
+describe.each([wolCheckHost, wolWakeHost])('$name probe contract', (tool) => {
+  const wake = tool === wolWakeHost;
+  it('keeps macOS permission advice for a lookup error', async () => {
+    installLanFakes({
+      platform: 'darwin',
+      tcpFallback: { kind: 'error', error: coded('ENOTFOUND') },
+    });
+    const result = await runToolContract(tool, { alias: 'nas' });
+    expect(contentText(result)).toMatch(/\.local.*Local Network/);
+  });
+
+  it('never assigns a full timer duration to an immediate system timeout', async () => {
+    installLanFakes({ tcpFallback: { kind: 'error', error: coded('ETIMEDOUT') } });
+    const result = await runToolContract(tool, { alias: 'nas' });
+    expect(contentText(result)).not.toContain('after 2.5 s');
+  });
+  const delayed = { kind: 'refused', afterMs: 2019 } as const;
+
+  it('recognizes a delayed Windows refusal on the single or closing probe', async () => {
+    installLanFakes({ platform: 'win32', tcpFallback: delayed });
+    const result = await runToolContract(tool, { alias: 'nas', ...(wake && { wait_for_s: 3 }) });
+    expect(result.structuredContent).toMatchObject(
+      wake
+        ? {
+            state: 'not_reachable',
+            probe: { attempts: 3, last_outcome: 'refused' },
+            elapsed_ms: 6519,
+          }
+        : { outcome: 'refused', latency_ms: 2019, attempts: 1 },
+    );
+    expect(contentText(result)).toContain('refused');
+    expect(contentText(result)).toContain('rejected');
+    expect(contentText(result)).not.toContain('machine is on');
+  });
+
+  it.each([
+    ['silent', undefined, 'firewall'],
+    ['unreachable', 'EHOSTUNREACH', 'network'],
+    [{ kind: 'error', error: coded('ENOTFOUND') }, 'ENOTFOUND', 'DHCP'],
+    [{ kind: 'error', error: coded('EAI_AGAIN') }, 'EAI_AGAIN', 'DHCP'],
+    [
+      { kind: 'error', error: Object.assign(coded('ESYSTEM'), { syscall: 'getaddrinfo' }) },
+      'ESYSTEM',
+      'DHCP',
+    ],
+    [{ kind: 'error', error: coded('ETIMEDOUT') }, 'ETIMEDOUT', 'firewall'],
+    [{ kind: 'error', error: new Error('private failure') }, undefined, 'network'],
+  ] as const)('distinguishes the final failure %j', async (last, code, hint) => {
+    installLanFakes({
+      tcp: { 'nas.home.arpa': [{ kind: 'error', error: coded('EACCES') }, 'refused', last] },
+    });
+    const result = await runToolContract(tool, { alias: 'nas', wait_for_s: 3 });
+    const data = structuredOf(result);
+    const text = contentText(result);
+    expect(data).toMatchObject(
+      wake
+        ? { probe: { attempts: 3, last_outcome: 'no_answer' } }
+        : { attempts: 3, outcome: 'no_answer' },
+    );
+    const field = wake ? 'probe.last_error_code' : 'error_code';
+    if (code) {
+      expect(data).toHaveProperty(field, code);
+      expect(parseMarkdown(text).textLines.join(' ')).toContain(code);
+    } else {
+      expect(data).not.toHaveProperty(field);
+    }
+    expect(JSON.stringify(result)).not.toMatch(/EACCES|private failure/);
+    expect(data.guidance).toContain(hint);
+    expect(parseMarkdown(text).quotedLines).toEqual([data.guidance]);
+    if (hint === 'firewall') {
+      expect(data.guidance).toMatch(/3 s/);
+      expect(data.guidance).toContain('check_port');
+      expect(data.guidance).toContain('active network profile');
+      expect(data.guidance).toContain('asleep');
+    } else {
+      expect(data.guidance).not.toMatch(/within|timed out|timeout/i);
+    }
+    if (hint === 'DHCP') expect(data.guidance).toMatch(/resolve.*before.*connect.*\.local/);
+  });
+
+  it.each([' 002 ', '0', '55', '  ', ''])(
+    'accepts wait_for_s %j with a mixed-case alias',
+    async (wait_for_s) => {
+      const fakes = installLanFakes({ tcpFallback: 'silent' });
+      const result = await runToolContract(tool, { alias: 'NAS', wait_for_s });
+      const window = wait_for_s.trim() ? Number(wait_for_s) : wake ? 30 : 0;
+      expect(result.structuredContent).toMatchObject({
+        alias: 'nas',
+        elapsed_ms: wake && !window ? 1000 : window * 1000 + (wake ? 4000 : 2500),
+      });
+      expect(fakes.tcp.connects.length).toBe(wake && !window ? 0 : Math.ceil(window / 2) + 1);
+      expect(fakes.udp.sockets).toHaveLength(wake ? 1 : 0);
+    },
+  );
+
+  it.each(['56', '-1', '+2', '2.0', '1e1', '０', '2 0', 'soon', true, false, 56, 0.5, -1])(
+    'rejects wait_for_s %j before opening sockets',
+    async (wait_for_s) => {
+      const fakes = installLanFakes();
+      const result = await runToolContract(tool, { alias: 'nas', wait_for_s });
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+      expect(contentText(result)).toContain('wait_for_s');
+      expect(fakes.tcp.connects).toHaveLength(0);
+      expect(fakes.udp.sockets).toHaveLength(0);
+    },
+  );
 });
 
 toolContractSuite(wolWakeHost, {

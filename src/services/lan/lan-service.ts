@@ -16,6 +16,7 @@ import { buildMagicPacket } from './magic-packet.js';
 import { resolveSegment, type SegmentResolution } from './segment.js';
 import type {
   LanDeps,
+  ProbeFailure,
   ProbeOutcome,
   ProbeResult,
   ProbeSummary,
@@ -27,8 +28,10 @@ import type {
 export const PACKET_COUNT = 3;
 /** Gap between magic packets. */
 export const PACKET_SPACING_MS = 500;
-/** Per-probe connect timeout. */
+/** Wake pre-probe and in-window polls must leave room for the next poll. */
 export const PROBE_TIMEOUT_MS = 1500;
+/** A single check or closing probe can wait for a delayed Windows refusal. */
+export const FINAL_PROBE_TIMEOUT_MS = 2500;
 /** Gap between confirmation polls, measured from the first packet. */
 export const POLL_INTERVAL_MS = 2000;
 
@@ -38,8 +41,19 @@ export type ResolvedSegment = Extract<SegmentResolution, { ok: true }>;
 type SendFailure = Extract<WakeResult, { kind: 'send_failed' }>;
 
 function errorCode(err: unknown): string | undefined {
-  const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === 'string' ? code : undefined;
+  if (!err || typeof err !== 'object' || !('code' in err)) return;
+  return typeof err.code === 'string' && err.code.length > 0 ? err.code : undefined;
+}
+
+function failureKind(err: NodeJS.ErrnoException, code: string | undefined): ProbeFailure {
+  if (
+    err.syscall === 'getaddrinfo' ||
+    code === 'ENOTFOUND' ||
+    code?.startsWith('EAI_') ||
+    code?.startsWith('DNS_')
+  )
+    return 'lookup';
+  return code === 'ETIMEDOUT' ? 'timeout' : 'socket';
 }
 
 /**
@@ -49,7 +63,10 @@ function errorCode(err: unknown): string | undefined {
  */
 export function classifyConnectError(err: unknown): Exclude<ProbeOutcome, 'open'> {
   if (errorCode(err) === 'ECONNREFUSED') return 'refused';
-  if (err instanceof AggregateError && err.errors.some((e) => errorCode(e) === 'ECONNREFUSED')) {
+  if (
+    err instanceof AggregateError &&
+    err.errors.some((e) => classifyConnectError(e) === 'refused')
+  ) {
     return 'refused';
   }
   return 'no_answer';
@@ -91,13 +108,20 @@ export class LanService {
     const socket = this.deps.connectTcp({ host, port });
 
     const { promise: answered, resolve } = Promise.withResolvers<ProbeResult>();
-    const settle = (outcome: ProbeOutcome) => {
-      if (outcome === 'no_answer') return resolve({ outcome });
+    const settle = (outcome: 'open' | 'refused') => {
       const answeredAt = clock.now();
       resolve({ outcome, answeredAt, latencyMs: Math.round(answeredAt - startedAt) });
     };
     /** Stays attached after `destroy()` so a late socket error can never go unhandled. */
-    const onError = (err: Error) => settle(classifyConnectError(err));
+    const onError = (err: NodeJS.ErrnoException) => {
+      if (classifyConnectError(err) === 'refused') return settle('refused');
+      const code = errorCode(err);
+      resolve({
+        outcome: 'no_answer',
+        failure: failureKind(err, code),
+        ...(code && { errorCode: code }),
+      });
+    };
     const onConnect = () => settle('open');
     socket.once('error', onError);
     socket.once('connect', onConnect);
@@ -105,7 +129,7 @@ export class LanService {
     const stopTimer = new AbortController();
     const timedOut = clock
       .sleep(timeoutMs, AbortSignal.any([signal, stopTimer.signal]))
-      .then((): ProbeResult => ({ outcome: 'no_answer' }));
+      .then((): ProbeResult => ({ outcome: 'no_answer', failure: 'timeout' }));
     try {
       return await Promise.race([answered, timedOut]);
     } finally {
@@ -142,9 +166,7 @@ export class LanService {
    * before sending (to tell `already_awake` from a real wake), every
    * `POLL_INTERVAL_MS` after the first packet while the `waitForS` window runs
    * (each poll cut off at the window's end), and once more when the window
-   * ends, with the full `PROBE_TIMEOUT_MS`. `not_reachable` comes only after
-   * that closing probe, so the call takes at most the pre-probe, the window,
-   * and the closing probe: `waitForS` + 2 × `PROBE_TIMEOUT_MS`. Probing is
+   * ends, with the full `FINAL_PROBE_TIMEOUT_MS`. Probing is
    * skipped entirely without an address or when `waitForS` is 0. A failed send
    * is a `send_failed` result; cancellation rejects.
    */
@@ -171,44 +193,71 @@ export class LanService {
     const sent = await this.transmit(packet, segment, profile.wol_port, signal);
     if (sent.kind === 'send_failed') return sent;
 
-    const summary = (attempts: number, last: ProbeOutcome): ProbeSummary => ({
-      address,
-      port,
-      attempts,
-      last_outcome: last,
-    });
+    const target = { address, port };
     if (preProbe.outcome === 'open') {
-      return { kind: 'sent', state: 'already_awake', probe: summary(1, 'open') };
+      return {
+        kind: 'sent',
+        state: 'already_awake',
+        probe: { ...target, attempts: 1, last_outcome: 'open' },
+      };
     }
 
-    const t0 = sent.firstSentAt;
-    const deadline = t0 + waitForS * 1000;
-    let attempts = 1;
-    const awake = (answeredAt: number): WakeResult => ({
+    const { attempts, last } = await this.poll(address, port, waitForS, signal, sent.firstSentAt);
+    const probe: ProbeSummary = {
+      ...target,
+      attempts: attempts + 1,
+      last_outcome: last.outcome,
+      ...(last.outcome === 'no_answer' && last.errorCode && { last_error_code: last.errorCode }),
+    };
+    if (last.outcome === 'open') {
+      return {
+        kind: 'sent',
+        state: 'awake',
+        probe,
+        timeToAnswerMs: Math.round(last.answeredAt - sent.firstSentAt),
+      };
+    }
+    return {
       kind: 'sent',
-      state: 'awake',
-      probe: summary(attempts, 'open'),
-      timeToAnswerMs: Math.round(answeredAt - t0),
-    });
+      state: 'not_reachable',
+      probe,
+      probeFailure: last.outcome === 'no_answer' ? last.failure : 'refused',
+    };
+  }
+
+  /** Checks never claim the wake lock. A zero window goes straight to one full probe. */
+  check(host: string, port: number, waitForS: number, signal: AbortSignal) {
+    return this.poll(host, port, waitForS, signal);
+  }
+
+  /** Checks start immediately. Wakes already probed before sending and start polling two seconds after the first packet. */
+  private async poll(
+    host: string,
+    port: number,
+    waitForS: number,
+    signal: AbortSignal,
+    firstSentAt?: number,
+  ): Promise<{ attempts: number; last: ProbeResult }> {
+    const start = firstSentAt ?? this.now();
+    const deadline = start + waitForS * 1000;
+    let attempts = 0;
 
     for (
-      let attemptAt = t0 + POLL_INTERVAL_MS;
+      let attemptAt = firstSentAt === undefined ? start : start + POLL_INTERVAL_MS;
       attemptAt < deadline;
       attemptAt += POLL_INTERVAL_MS
     ) {
       await this.sleepUntil(attemptAt, signal);
       const remaining = deadline - this.now();
       if (remaining <= 0) break;
-      const result = await this.probe(address, port, Math.min(PROBE_TIMEOUT_MS, remaining), signal);
+      const last = await this.probe(host, port, Math.min(PROBE_TIMEOUT_MS, remaining), signal);
       attempts++;
-      if (result.outcome === 'open') return awake(result.answeredAt);
+      if (last.outcome === 'open') return { attempts, last };
     }
 
     await this.sleepUntil(deadline, signal);
-    const closing = await this.probe(address, port, PROBE_TIMEOUT_MS, signal);
-    attempts++;
-    if (closing.outcome === 'open') return awake(closing.answeredAt);
-    return { kind: 'sent', state: 'not_reachable', probe: summary(attempts, closing.outcome) };
+    const last = await this.probe(host, port, FINAL_PROBE_TIMEOUT_MS, signal);
+    return { attempts: attempts + 1, last };
   }
 
   /** Sleep until clock time `at`; returns at once when it has already passed. */

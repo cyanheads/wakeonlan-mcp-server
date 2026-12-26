@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getHostRegistry } from '@/services/hosts/host-registry.js';
 import {
+  FINAL_PROBE_TIMEOUT_MS,
   getLanService,
   PACKET_COUNT,
   POLL_INTERVAL_MS,
@@ -16,14 +17,23 @@ import {
 } from '@/services/lan/lan-service.js';
 import type { WakeResult } from '@/services/lan/types.js';
 import { aliasInput, NO_PROFILES_HINT, unknownHostDetails } from '../host-alias.js';
-import { aliasSpan, blockquote, flattenLine, hostPort, refusedGuidance } from '../text.js';
+import {
+  aliasSpan,
+  BROADCAST_RECOVERY,
+  blockquote,
+  flattenLine,
+  hostPort,
+  noAnswerGuidance,
+  refusedGuidance,
+} from '../text.js';
+import { MAX_WAIT_S, waitForSeconds } from '../wait-for-s.js';
 
-const MAX_WAIT_S = 55;
 const DEFAULT_WAIT_S = 30;
 const POLL_INTERVAL_S = POLL_INTERVAL_MS / 1000;
 const PROBE_TIMEOUT_S = PROBE_TIMEOUT_MS / 1000;
-/** The probe before the packets plus the one when the window ends: a call's time beyond wait_for_s. */
-const OVERRUN_S = 2 * PROBE_TIMEOUT_S;
+const FINAL_PROBE_TIMEOUT_S = FINAL_PROBE_TIMEOUT_MS / 1000;
+/** The pre-probe and closing probe are outside the requested wait window. */
+const OVERRUN_S = PROBE_TIMEOUT_S + FINAL_PROBE_TIMEOUT_S;
 
 const DARWIN_SOCKET_HINT =
   'On macOS 15 and later, the user must allow Local Network access for the app that launched this server (System Settings > Privacy & Security > Local Network); the first send after that prompt appears can fail before it is answered. Retry wol_wake_host once access is allowed, and call wol_list_reference with topic sender-environment if it still fails.';
@@ -33,22 +43,33 @@ type SentResult = Extract<WakeResult, { kind: 'sent' }>;
 /** Guidance for the states that leave the agent a next step. */
 function wakeGuidance(
   result: SentResult,
-  context: { broadcast: string; waitForS: number; wolPort: number },
+  context: { broadcast: string; waitForS: number; wolPort: number; platform: NodeJS.Platform },
 ): string | undefined {
   if (result.state === 'unverified') {
     return result.unverifiedReason === 'no_address'
       ? "Packets sent, but this host's profile has no address, so the wake cannot be confirmed. Add an address to the profile to enable confirmation; call wol_list_reference with topic host-profiles for the format."
-      : 'Packets sent; no check was made because wait_for_s is 0. Call wol_check_host to confirm the host came up.';
+      : 'Packets sent without checking because wait_for_s is 0. Call wol_check_host with wait_for_s to wait for a slow boot without sending more magic packets.';
   }
-  if (result.state !== 'not_reachable' || !result.probe) return;
-  const { address, port, last_outcome } = result.probe;
-  if (last_outcome === 'refused') return refusedGuidance(address, port);
-  return `Sent ${PACKET_COUNT} packets to ${context.broadcast}:${context.wolPort}, but ${hostPort(address, port)} did not answer within ${context.waitForS} s. A cold boot can take longer, so re-check with wol_check_host in a minute. If it never answers, call wol_list_reference with topic troubleshooting.`;
+  if (result.state !== 'not_reachable') return;
+  const { address, port } = result.probe;
+  if (result.probeFailure === 'refused') return refusedGuidance(address, port);
+  const diagnosis = noAnswerGuidance(
+    result.probeFailure,
+    address,
+    port,
+    context.waitForS,
+    context.platform,
+  );
+  const next =
+    result.probeFailure === 'timeout'
+      ? ' For a slow boot, call wol_check_host with wait_for_s. If it never answers, call wol_list_reference with topic troubleshooting.'
+      : '';
+  return `Sent ${PACKET_COUNT} packets to ${context.broadcast}:${context.wolPort}. ${diagnosis}${next}`;
 }
 
 export const wolWakeHost = tool('wol_wake_host', {
   title: 'Wake Host',
-  description: `Send Wake-on-LAN magic packets to a configured host and, by default, wait until it answers on its TCP check port. Name the host by its alias from wol_list_hosts; the MAC, broadcast address, and ports come from the operator's profile, and a host this machine has no interface on (on_segment false in wol_list_hosts) is refused before anything is sent. It probes the check port once, sends ${PACKET_COUNT} packets, then re-probes every ${POLL_INTERVAL_S} seconds until the port answers or wait_for_s elapses, with one last probe when it elapses; each probe waits at most ${PROBE_TIMEOUT_S} seconds, so the call returns within wait_for_s + ${OVERRUN_S} seconds. The result state is already_awake (the port answered before the packets went out; they are still sent), awake (a probe after the packets connected, with time_to_answer_ms), not_reachable (no probe connected, the last one included; the host may still be booting, so re-check with wol_check_host), or unverified (no probe ran: wait_for_s was 0, or the profile has no address).`,
+  description: `Send Wake-on-LAN magic packets to a configured host by alias from wol_list_hosts. The MAC, broadcast address, and ports come from the operator's profile. If no interface matches the configured broadcast or a broadcast cannot be derived (on_segment false), nothing is sent. Probe once, send ${PACKET_COUNT} packets, then re-probe every ${POLL_INTERVAL_S} seconds until the check port opens or wait_for_s elapses, with one last probe when it elapses. Allow ${PROBE_TIMEOUT_S} seconds before sending and ${FINAL_PROBE_TIMEOUT_S} seconds for the last probe. The probe and wait budget is wait_for_s + ${OVERRUN_S} seconds. States are already_awake (connected before sending, all packets still sent), awake (connected after sending, with time_to_answer_ms as an upper bound on when the port opened), not_reachable (no connection) or unverified (no address or wait_for_s was 0). A no_answer result can reflect sleep, firewall filtering, lookup failure or other network errors. For a slow boot use wol_check_host with wait_for_s.`,
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -58,14 +79,9 @@ export const wolWakeHost = tool('wol_wake_host', {
   auth: ['wol:wake'],
   input: z.object({
     alias: aliasInput,
-    wait_for_s: z
-      .preprocess(
-        (value) => (value === '' ? undefined : value),
-        z.number().int().min(0).max(MAX_WAIT_S).default(DEFAULT_WAIT_S),
-      )
-      .describe(
-        `Seconds to wait for the host's check port to answer after the first packet (0–${MAX_WAIT_S}, default ${DEFAULT_WAIT_S}). A last probe runs when the window ends, so the call returns within wait_for_s + ${OVERRUN_S} seconds. 0 sends and returns without checking. ${MAX_WAIT_S} is the cap so the whole call, at most ${MAX_WAIT_S + OVERRUN_S} seconds, fits inside the 60-second request timeout many MCP clients apply; re-check a slow cold boot with wol_check_host.`,
-      ),
+    wait_for_s: waitForSeconds(DEFAULT_WAIT_S).describe(
+      `Seconds to wait for the check port to open after the first packet (0–${MAX_WAIT_S}, default ${DEFAULT_WAIT_S}). 0 sends without checking. A last probe runs when the window ends unless already open. The probe and wait budget is wait_for_s + ${OVERRUN_S} seconds, at most ${MAX_WAIT_S + OVERRUN_S} seconds under a typical 60-second request timeout. Use wol_check_host for a longer boot.`,
+    ),
   }),
   output: z.object({
     alias: z.string().describe('Canonical alias as configured.'),
@@ -102,7 +118,13 @@ export const wolWakeHost = tool('wol_wake_host', {
         last_outcome: z
           .enum(['open', 'refused', 'no_answer'])
           .describe(
-            'Outcome of the last probe. open: connected. refused: the machine answered but nothing listens on the port. no_answer: nothing answered within the probe timeout.',
+            'Outcome of the last probe. open: connected. refused: actively rejected. no_answer: timeout, lookup failure or other network error.',
+          ),
+        last_error_code: z
+          .string()
+          .optional()
+          .describe(
+            'System error code if the final no_answer probe supplied one. A probe timer expiry has no code.',
           ),
       })
       .optional()
@@ -112,7 +134,7 @@ export const wolWakeHost = tool('wol_wake_host', {
       .int()
       .optional()
       .describe(
-        `Time from the first packet to the confirmation poll that connected, in ms. Polls run every ${POLL_INTERVAL_S} seconds and once more when the window ends, so this is an upper bound on when the check port started answering, not the exact moment; when that last poll connected, it runs past wait_for_s by up to ${PROBE_TIMEOUT_S} seconds. Present only when state is awake.`,
+        `Time from the first packet to the confirmation poll that connected, in ms. Polls run every ${POLL_INTERVAL_S} seconds and once more when the window ends, so this is an upper bound on when the check port started answering. A successful closing probe runs past wait_for_s by up to ${FINAL_PROBE_TIMEOUT_S} seconds. Present only when state is awake.`,
       ),
     elapsed_ms: z.number().int().describe('Wall-clock time for the whole call, in ms.'),
     guidance: z
@@ -135,7 +157,7 @@ export const wolWakeHost = tool('wol_wake_host', {
       when: "The profile's broadcast address (configured or derived) is not the directed broadcast of any local interface, or no broadcast can be derived. Nothing is sent.",
       severity: 'warning',
       recovery:
-        "Nothing was sent: this machine has no network interface on the host's subnet. Call wol_check_host to see whether the host is already awake. Waking it needs the server on a machine attached to that LAN, or a corrected broadcast in the profile; wol_list_reference with topic sender-environment covers the WSL2, VPN, and container setups that cause this.",
+        'Nothing was sent. No local interface matched. Call wol_check_host if the profile has an address to check. Waking it needs the server on a machine attached to that LAN, or a corrected broadcast in the profile; wol_list_reference with topic sender-environment covers the WSL2, VPN, and container setups that cause this.',
     },
     {
       reason: 'wake_in_progress',
@@ -143,8 +165,7 @@ export const wolWakeHost = tool('wol_wake_host', {
       when: 'Another wol_wake_host call for the same host is still running; one wake per host runs at a time. Nothing is sent.',
       retryable: true,
       severity: 'notice',
-      recovery:
-        'Another wol_wake_host call for this host is still running and returns within a minute. Call wol_check_host to see whether the host is up, or retry wol_wake_host once that call has returned.',
+      recovery: `Another wol_wake_host call for this host is still running with a probe and wait budget of up to ${MAX_WAIT_S + OVERRUN_S} seconds. Call wol_check_host if the profile has an address, or retry wol_wake_host once that call has returned.`,
     },
     {
       reason: 'socket_error',
@@ -181,17 +202,25 @@ export const wolWakeHost = tool('wol_wake_host', {
       const subnets =
         segment.localSubnets.map((s) => `${flattenLine(s.interface)} ${s.cidr}`).join(', ') ||
         'none';
+      const { expected } = segment;
+      const correction = expected
+        ? ` The subnet on ${flattenLine(expected.interface)} containing ${profile.address} uses ${expected.broadcast}.`
+        : '';
       const problem =
         segment.broadcast !== undefined
           ? `Broadcast ${segment.broadcast} for "${alias}" is not the directed broadcast of any local interface.`
           : `No broadcast for "${alias}" could be derived from its address ${profile.address}: it is not inside any local IPv4 subnet.`;
       throw ctx.fail(
         'off_segment',
-        `${problem} Local IPv4 subnets compared: ${subnets}.`,
+        `${problem}${correction} Local IPv4 subnets compared: ${subnets}.`,
         {
           alias,
           ...(segment.broadcast !== undefined && { broadcast: segment.broadcast }),
           local_subnets: segment.localSubnets,
+          ...(expected && {
+            expected_broadcast: expected.broadcast,
+            recovery: { hint: `Nothing was sent. ${BROADCAST_RECOVERY}` },
+          }),
         },
         { literals: [alias] },
       );
@@ -225,22 +254,24 @@ export const wolWakeHost = tool('wol_wake_host', {
       broadcast: segment.broadcast,
       waitForS: input.wait_for_s,
       wolPort: profile.wol_port,
+      platform: lan.platform,
     });
-    ctx.log.info('Wake finished', { alias, state: result.state, attempts: result.probe?.attempts });
+    const probe = result.state === 'unverified' ? undefined : result.probe;
+    ctx.log.info('Wake finished', { alias, state: result.state, attempts: probe?.attempts });
 
     return {
       alias,
       mac: profile.mac,
       state: result.state,
-      ...(result.unverifiedReason !== undefined && { unverified_reason: result.unverifiedReason }),
+      ...(result.state === 'unverified' && { unverified_reason: result.unverifiedReason }),
       packets_sent: PACKET_COUNT,
       broadcast: segment.broadcast,
       wol_port: profile.wol_port,
       interface: segment.interface,
       local_address: segment.localAddress,
       secureon_set: profile.secureon !== undefined,
-      ...(result.probe !== undefined && { probe: result.probe }),
-      ...(result.timeToAnswerMs !== undefined && { time_to_answer_ms: result.timeToAnswerMs }),
+      ...(probe !== undefined && { probe }),
+      ...(result.state === 'awake' && { time_to_answer_ms: result.timeToAnswerMs }),
       elapsed_ms: Math.round(lan.now() - startedAt),
       ...(guidance !== undefined && { guidance }),
     };
@@ -260,6 +291,8 @@ export const wolWakeHost = tool('wol_wake_host', {
       lines.push(
         `- **Probe:** ${hostPort(address, port)} (TCP), ${attempts} attempt${attempts === 1 ? '' : 's'}, last outcome ${last_outcome}${connected}`,
       );
+      if (result.probe.last_error_code !== undefined)
+        lines.push(`- **Last error code:** ${escapeMarkdownInline(result.probe.last_error_code)}`);
     }
     lines.push(
       `- **Packets:** ${result.packets_sent} → ${result.broadcast}:${result.wol_port} via ${escapeMarkdownInline(flattenLine(result.interface))} (${result.local_address}), secureon_set: ${result.secureon_set ? 'yes' : 'no'}`,

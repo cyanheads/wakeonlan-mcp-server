@@ -7,6 +7,7 @@
  */
 
 import { fuzzTool } from '@cyanheads/mcp-ts-core/testing/fuzz';
+import fc from 'fast-check';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { wolCheckHost } from '@/mcp-server/tools/definitions/check-host.tool.js';
 import { wolListHosts } from '@/mcp-server/tools/definitions/list-hosts.tool.js';
@@ -50,6 +51,23 @@ beforeEach(async () => {
 });
 
 describe('fuzz', () => {
+  it('both wait windows accept padded decimal digits only within bounds', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 120 }),
+        fc.integer({ min: 0, max: 100 }),
+        (seconds, padding) => {
+          const wait_for_s = `\t ${'0'.repeat(padding)}${seconds} \n`;
+          for (const tool of [wolCheckHost, wolWakeHost]) {
+            const parsed = tool.input.safeParse({ alias: 'nas', wait_for_s });
+            expect(parsed.success).toBe(seconds <= 55);
+            if (parsed.success) expect(parsed.data.wait_for_s).toBe(seconds);
+          }
+        },
+      ),
+      { seed: SEED },
+    );
+  });
   it.each([
     ['wol_wake_host', wolWakeHost],
     ['wol_check_host', wolCheckHost],

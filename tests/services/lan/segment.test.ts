@@ -1,7 +1,7 @@
 /**
  * @fileoverview IPv4 math and the segment-resolution table: configured and
  * derived broadcasts, off-segment results, skipped /0, /31, /32, and null-cidr
- * entries, the loopback fixture, and first-match ordering across NICs.
+ * entries, the loopback fixture, and prefix and tie ordering across NICs.
  * @module tests/services/lan/segment.test
  */
 
@@ -233,7 +233,67 @@ describe('resolveSegment — loopback verification fixture', () => {
 });
 
 describe('resolveSegment — several matching interfaces', () => {
-  it('picks the first match in networkInterfaces() order', () => {
+  const vpn = [v4('10.8.0.6', '255.0.0.0', '10.8.0.6/8')];
+  const wide = [v4('10.1.0.5', '255.255.254.0', '10.1.0.5/23')];
+  const lan = [v4('10.1.1.20', '255.255.255.0', '10.1.1.20/24')];
+
+  it('derives from the longest prefix across nested subnets regardless of order', () => {
+    for (const table of [
+      { vpn, wide, lan },
+      { lan, wide, vpn },
+      { wide, lan, vpn },
+    ]) {
+      expect(resolveSegment({ address: '10.1.1.50' }, table)).toEqual({
+        ok: true,
+        broadcast: '10.1.1.255',
+        broadcastSource: 'derived',
+        interface: 'lan',
+        localAddress: '10.1.1.20',
+      });
+    }
+  });
+
+  it.each([
+    ['10.1.0.50', 'wide'],
+    ['10.1.1.50', 'lan'],
+    ['198.51.100.20', 'lan'],
+    ['nas.home.arpa', 'lan'],
+    ['2001:db8::50', 'lan'],
+    [undefined, 'lan'],
+  ] as const)(
+    'ranks exact broadcast matches by containment then prefix for %s',
+    (address, expected) => {
+      const profile = { broadcast: '10.1.1.255', ...(address && { address }) };
+      for (const table of [
+        { wide, lan },
+        { lan, wide },
+      ]) {
+        expect(resolveSegment(profile, table)).toMatchObject({
+          ok: true,
+          interface: expected,
+          broadcastSource: 'configured',
+        });
+      }
+    },
+  );
+
+  it('keeps comparison order when reporting a mismatch across nested subnets', () => {
+    expect(
+      resolveSegment({ address: '10.1.1.50', broadcast: '10.1.2.255' }, { vpn, lan, wide }),
+    ).toMatchObject({
+      ok: false,
+      expected: { interface: 'lan', broadcast: '10.1.1.255' },
+      localSubnets: [{ interface: 'vpn' }, { interface: 'lan' }, { interface: 'wide' }],
+    });
+  });
+
+  it('keeps the configured destination when a broader matching network covers the host', () => {
+    expect(
+      resolveSegment({ address: '10.1.1.50', broadcast: '10.255.255.255' }, { vpn, lan }),
+    ).toMatchObject({ ok: true, interface: 'vpn', broadcastSource: 'configured' });
+  });
+
+  it('breaks equal-prefix ties in networkInterfaces() order', () => {
     expect(resolveSegment({ address: '192.0.2.50' }, TWO_NIC_TABLE)).toMatchObject({
       interface: 'en0',
       localAddress: '192.0.2.10',

@@ -30,6 +30,8 @@ export type SegmentResolution =
       /** The configured broadcast; absent when none was configured and none could be derived. */
       broadcast?: string;
       broadcastSource: 'configured' | 'unresolved';
+      /** Local alternative when the configured value fails. Never used to send. */
+      expected?: { broadcast: string; interface: string };
       localSubnets: LocalSubnet[];
       ok: false;
     };
@@ -99,47 +101,62 @@ function candidates(interfaces: InterfaceTable): Candidate[] {
  * - `broadcast` omitted: `address` must be an IPv4 literal inside a non-internal
  *   entry's subnet, or equal an internal entry's address.
  *
- * Several matches (Wi-Fi and Ethernet on one subnet): the first in
- * `networkInterfaces()` order wins.
+ * For a shared broadcast, prefer a subnet containing the host. Within each
+ * group the longest prefix wins, preserving interface order for ties.
  */
 export function resolveSegment(
   profile: Pick<HostProfile, 'address' | 'broadcast'>,
   interfaces: InterfaceTable,
 ): SegmentResolution {
   const table = candidates(interfaces);
-  const localSubnets = table.map((c) => ({ interface: c.interface, cidr: c.cidr }));
   const { address, broadcast } = profile;
+  const host = address && isIPv4(address) ? ipv4ToInt(address) : undefined;
+  const target = broadcast === undefined ? undefined : ipv4ToInt(broadcast);
+  let containing: SubnetCandidate | undefined;
+  let matching: SubnetCandidate | undefined;
+  let matchingHost: SubnetCandidate | undefined;
 
-  if (broadcast) {
-    const target = ipv4ToInt(broadcast);
-    const match = table.find((c) =>
-      c.internal ? c.address === broadcast : c.broadcast === target,
-    );
-    return match
-      ? {
+  for (const entry of table) {
+    if (entry.internal) {
+      if (entry.address === (broadcast ?? address)) {
+        return {
           ok: true,
-          broadcast,
-          broadcastSource: 'configured',
-          interface: match.interface,
-          localAddress: match.address,
-        }
-      : { ok: false, broadcast, broadcastSource: 'configured', localSubnets };
+          broadcast: entry.address,
+          broadcastSource: broadcast === undefined ? 'derived' : 'configured',
+          interface: entry.interface,
+          localAddress: entry.address,
+        };
+      }
+      continue;
+    }
+    // Unsigned contiguous masks increase with prefix length. Strict comparison keeps ties stable.
+    const contains = host !== undefined && (host & entry.mask) >>> 0 === entry.network;
+    if (contains && (!containing || entry.mask > containing.mask)) containing = entry;
+    if (entry.broadcast !== target) continue;
+    if (!matching || entry.mask > matching.mask) matching = entry;
+    if (contains && (!matchingHost || entry.mask > matchingHost.mask)) matchingHost = entry;
   }
 
-  if (address && isIPv4(address)) {
-    const host = ipv4ToInt(address);
-    const match = table.find((c) =>
-      c.internal ? c.address === address : (host & c.mask) >>> 0 === c.network,
-    );
-    if (match) {
-      return {
-        ok: true,
-        broadcast: match.internal ? match.address : intToIpv4(match.broadcast),
-        broadcastSource: 'derived',
-        interface: match.interface,
-        localAddress: match.address,
-      };
-    }
+  const match = broadcast === undefined ? containing : (matchingHost ?? matching);
+  if (match) {
+    return {
+      ok: true,
+      broadcast: broadcast ?? intToIpv4(match.broadcast),
+      broadcastSource: broadcast === undefined ? 'derived' : 'configured',
+      interface: match.interface,
+      localAddress: match.address,
+    };
   }
-  return { ok: false, broadcastSource: 'unresolved', localSubnets };
+
+  const localSubnets = table.map((c) => ({ interface: c.interface, cidr: c.cidr }));
+  if (broadcast === undefined) return { ok: false, broadcastSource: 'unresolved', localSubnets };
+  return {
+    ok: false,
+    broadcast,
+    broadcastSource: 'configured',
+    localSubnets,
+    ...(containing && {
+      expected: { interface: containing.interface, broadcast: intToIpv4(containing.broadcast) },
+    }),
+  };
 }

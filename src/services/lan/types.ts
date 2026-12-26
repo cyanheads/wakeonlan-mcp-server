@@ -33,8 +33,11 @@ export interface LanDeps {
   platform: NodeJS.Platform;
 }
 
-/** `open` is the only reachable outcome; `refused` means the machine answered but nothing listens. */
+/** Only `open` establishes reachability. A rejection may come from a firewall. */
 export type ProbeOutcome = 'open' | 'refused' | 'no_answer';
+
+/** What stopped a probe before an answer. A socket error can lack a code. */
+export type ProbeFailure = 'lookup' | 'timeout' | 'socket';
 
 export type ProbeResult =
   | {
@@ -44,16 +47,15 @@ export type ProbeResult =
       latencyMs: number;
       outcome: 'open' | 'refused';
     }
-  | { outcome: 'no_answer' };
+  | { outcome: 'no_answer'; failure: ProbeFailure; errorCode?: string };
 
 /** Where a UDP send failed. */
 export type SendStage = 'bind' | 'set_broadcast' | 'send';
 
-export type WakeState = 'already_awake' | 'awake' | 'not_reachable' | 'unverified';
-
 export interface ProbeSummary {
   address: string;
   attempts: number;
+  last_error_code?: string;
   last_outcome: ProbeOutcome;
   port: number;
 }
@@ -67,11 +69,12 @@ export type WakeResult =
       packetsSent: number;
       stage: SendStage;
     }
+  | { kind: 'sent'; state: 'unverified'; unverifiedReason: 'wait_disabled' | 'no_address' }
+  | { kind: 'sent'; state: 'already_awake'; probe: ProbeSummary }
+  | { kind: 'sent'; state: 'awake'; probe: ProbeSummary; timeToAnswerMs: number }
   | {
       kind: 'sent';
-      probe?: ProbeSummary;
-      state: WakeState;
-      /** First packet sent → probe connected; `awake` only. */
-      timeToAnswerMs?: number;
-      unverifiedReason?: 'wait_disabled' | 'no_address';
+      state: 'not_reachable';
+      probe: ProbeSummary;
+      probeFailure: ProbeFailure | 'refused';
     };

@@ -56,6 +56,10 @@ function setup(options: LanFakeOptions = {}) {
 const live = () => new AbortController().signal;
 
 describe('classifyConnectError', () => {
+  it('preserves a refusal inside nested multi-address errors', () => {
+    const inner = new AggregateError([coded('ENETUNREACH'), coded('ECONNREFUSED')]);
+    expect(classifyConnectError(new AggregateError([coded('ETIMEDOUT'), inner]))).toBe('refused');
+  });
   it.each([
     ['ECONNREFUSED', coded('ECONNREFUSED'), 'refused'],
     ['EHOSTUNREACH', coded('EHOSTUNREACH'), 'no_answer'],
@@ -126,6 +130,8 @@ describe('LanService.probe', () => {
     const { lan, clock, tcp } = setup({ tcp: { '192.0.2.50': ['unreachable'] } });
     await expect(lan.probe('192.0.2.50', 22, PROBE_TIMEOUT_MS, live())).resolves.toEqual({
       outcome: 'no_answer',
+      failure: 'socket',
+      errorCode: 'EHOSTUNREACH',
     });
     expect(clock.now()).toBe(START + LATENCY.unreachable);
     expect(tcp.connects[0]?.socket.destroyCount).toBe(1);
@@ -135,6 +141,7 @@ describe('LanService.probe', () => {
     const { lan, clock, tcp } = setup({ tcp: { '192.0.2.50': ['silent'] } });
     await expect(lan.probe('192.0.2.50', 22, 1000, live())).resolves.toEqual({
       outcome: 'no_answer',
+      failure: 'timeout',
     });
     expect(clock.now()).toBe(START + 1000);
     expect(tcp.connects[0]?.socket.destroyCount).toBe(1);
@@ -146,6 +153,7 @@ describe('LanService.probe', () => {
     });
     await expect(lan.probe('192.0.2.50', 22, PROBE_TIMEOUT_MS, live())).resolves.toEqual({
       outcome: 'no_answer',
+      failure: 'timeout',
     });
     expect(clock.now()).toBe(START + PROBE_TIMEOUT_MS);
     expect(tcp.connects[0]?.socket.listenerCount('connect')).toBe(0);
@@ -193,6 +201,40 @@ describe('LanService.probe', () => {
     expect(clock.now()).toBe(START + 400);
     expect(tcp.connects[0]?.socket.destroyCount).toBe(1);
     expect(clock.pending).toBe(0);
+  });
+});
+
+describe('LanService.check', () => {
+  it.each(Array.from({ length: 56 }, (_, i) => i))(
+    'clamps and closes a %d s check without UDP',
+    async (waitForS) => {
+      const { lan, tcp, udp, clock } = setup();
+      const result = await lan.check('nas.home.arpa', 445, waitForS, live());
+      const starts = Array.from({ length: Math.ceil(waitForS / 2) }, (_, i) => i * 2000);
+      starts.push(waitForS * 1000);
+      expect(tcp.connects.map((c) => c.at - START)).toEqual(starts);
+      expect(
+        tcp.connects.every(
+          (c) => c.host === 'nas.home.arpa' && c.port === 445 && c.socket.destroyCount === 1,
+        ),
+      ).toBe(true);
+      expect(udp.sockets).toHaveLength(0);
+      expect(result).toEqual({
+        attempts: starts.length,
+        last: { outcome: 'no_answer', failure: 'timeout' },
+      });
+      expect(clock.now() - START).toBe(waitForS * 1000 + 2500);
+      expect(clock.sleeps[0]?.ms).toBe(waitForS === 0 ? 2500 : waitForS === 1 ? 1000 : 1500);
+    },
+  );
+
+  it('rejects a refusal arriving just beyond the final budget', async () => {
+    const { lan, clock } = setup({ tcpFallback: { kind: 'refused', afterMs: 2501 } });
+    expect(await lan.check('nas.home.arpa', 445, 3, live())).toEqual({
+      attempts: 3,
+      last: { outcome: 'no_answer', failure: 'timeout' },
+    });
+    expect(clock.now() - START).toBe(5500);
   });
 });
 
@@ -434,6 +476,7 @@ describe('LanService.wake — states and the poll schedule', () => {
       kind: 'sent',
       state: 'not_reachable',
       probe: { address: '192.0.2.50', port: 22, attempts: 4, last_outcome: 'no_answer' },
+      probeFailure: 'timeout',
     });
     expect(fakes.clock.sleeps).toEqual([
       { at: START, ms: PROBE_TIMEOUT_MS }, // pre-probe timeout
@@ -443,9 +486,9 @@ describe('LanService.wake — states and the poll schedule', () => {
       { at: t0 + 2000, ms: PROBE_TIMEOUT_MS },
       { at: t0 + 3500, ms: 500 }, // wait for the t0 + 4 s poll
       { at: t0 + 4000, ms: 1000 }, // clamped: only 1 s remains before the deadline
-      { at: deadline, ms: PROBE_TIMEOUT_MS }, // the closing probe, with the full timeout
+      { at: deadline, ms: 2500 },
     ]);
-    expect(fakes.clock.now()).toBe(deadline + PROBE_TIMEOUT_MS);
+    expect(fakes.clock.now()).toBe(deadline + 2500);
   });
 
   it('returns not_reachable with refused when every probe is refused', async () => {
@@ -469,13 +512,13 @@ describe('LanService.wake — states and the poll schedule', () => {
 
   // wait_for_s → total probes, and when the call returns relative to the first packet (t0).
   // A poll runs only inside the window, so a window shorter than the 2 s poll interval
-  // has none; every window then ends with the closing probe, which times out 1.5 s later.
+  // has none; every window then ends with the closing probe, which times out 2.5 s later.
   it.each([
-    [1, 2, 2500],
-    [2, 2, 3500],
-    [3, 3, 4500],
-    [4, 3, 5500],
-    [5, 4, 6500],
+    [1, 2, 3500],
+    [2, 2, 4500],
+    [3, 3, 5500],
+    [4, 3, 6500],
+    [5, 4, 7500],
   ])(
     'with wait_for_s %d, probes %d time(s) and returns at t0 + %d ms',
     async (waitForS, attempts, endsAt) => {
@@ -485,21 +528,21 @@ describe('LanService.wake — states and the poll schedule', () => {
       expect(result).toMatchObject({ state: 'not_reachable', probe: { attempts } });
       const t0 = START + PROBE_TIMEOUT_MS;
       expect(fakes.clock.now()).toBe(t0 + endsAt);
-      expect(fakes.clock.now()).toBeLessThanOrEqual(t0 + waitForS * 1000 + PROBE_TIMEOUT_MS);
+      expect(fakes.clock.now()).toBeLessThanOrEqual(t0 + waitForS * 1000 + 2500);
     },
   );
 
-  it('never runs past the 1.5 s pre-probe + wait_for_s + the 1.5 s closing probe at the 55 s cap', async () => {
+  it('never runs past the 1.5 s pre-probe + wait_for_s + the 2.5 s closing probe at the 55 s cap', async () => {
     const fakes = setup({ tcp: { '192.0.2.50': ['silent'] } });
     const gpuBox = await profileOf(PROFILES.gpuBox);
     const result = await fakes.lan.wake(gpuBox, fakes.segmentOf(gpuBox), 55, live());
     expect(result).toMatchObject({ state: 'not_reachable', probe: { attempts: 29 } });
-    expect(fakes.clock.now() - START).toBe(PROBE_TIMEOUT_MS + 55_000 + PROBE_TIMEOUT_MS);
+    expect(fakes.clock.now() - START).toBe(59_000);
     // The 28th probe starts at t0 + 54 s with only 1 s left before the deadline; the 29th
     // is the closing probe at the deadline.
     expect(fakes.clock.sleeps.slice(-2)).toEqual([
       { at: START + PROBE_TIMEOUT_MS + 54_000, ms: 1000 },
-      { at: START + PROBE_TIMEOUT_MS + 55_000, ms: PROBE_TIMEOUT_MS },
+      { at: START + 1500 + 55_000, ms: 2500 },
     ]);
   });
 
@@ -588,31 +631,31 @@ describe('LanService.wake — the closing probe when the window ends', () => {
     [1, 'refused', 1000, 'awake', 2, 'open', 1004, 1004],
     [1, 'silent', 1000, 'awake', 2, 'open', 1004, 1004],
     [1, 'refused', 'never', 'not_reachable', 2, 'refused', 1002, undefined],
-    [1, 'silent', 'never', 'not_reachable', 2, 'no_answer', 2500, undefined],
+    [1, 'silent', 'never', 'not_reachable', 2, 'no_answer', 3500, undefined],
     [2, 'refused', 20, 'awake', 2, 'open', 2004, 2004],
     [2, 'silent', 20, 'awake', 2, 'open', 2004, 2004],
     [2, 'refused', 2000, 'awake', 2, 'open', 2004, 2004],
     [2, 'silent', 2000, 'awake', 2, 'open', 2004, 2004],
     [2, 'refused', 'never', 'not_reachable', 2, 'refused', 2002, undefined],
-    [2, 'silent', 'never', 'not_reachable', 2, 'no_answer', 3500, undefined],
+    [2, 'silent', 'never', 'not_reachable', 2, 'no_answer', 4500, undefined],
     [3, 'refused', 2500, 'awake', 3, 'open', 3004, 3004],
     [3, 'silent', 2500, 'awake', 3, 'open', 3004, 3004],
     [3, 'refused', 3000, 'awake', 3, 'open', 3004, 3004],
     [3, 'silent', 3000, 'awake', 3, 'open', 3004, 3004],
     [3, 'refused', 'never', 'not_reachable', 3, 'refused', 3002, undefined],
-    [3, 'silent', 'never', 'not_reachable', 3, 'no_answer', 4500, undefined],
+    [3, 'silent', 'never', 'not_reachable', 3, 'no_answer', 5500, undefined],
     [5, 'refused', 4500, 'awake', 4, 'open', 5004, 5004],
     [5, 'silent', 4500, 'awake', 4, 'open', 5004, 5004],
     [5, 'refused', 5000, 'awake', 4, 'open', 5004, 5004],
     [5, 'silent', 5000, 'awake', 4, 'open', 5004, 5004],
     [5, 'refused', 'never', 'not_reachable', 4, 'refused', 5002, undefined],
-    [5, 'silent', 'never', 'not_reachable', 4, 'no_answer', 6500, undefined],
+    [5, 'silent', 'never', 'not_reachable', 4, 'no_answer', 7500, undefined],
     [55, 'refused', 54_500, 'awake', 29, 'open', 55_004, 55_004],
     [55, 'silent', 54_500, 'awake', 29, 'open', 55_004, 55_004],
     [55, 'refused', 55_000, 'awake', 29, 'open', 55_004, 55_004],
     [55, 'silent', 55_000, 'awake', 29, 'open', 55_004, 55_004],
     [55, 'refused', 'never', 'not_reachable', 29, 'refused', 55_002, undefined],
-    [55, 'silent', 'never', 'not_reachable', 29, 'no_answer', 56_500, undefined],
+    [55, 'silent', 'never', 'not_reachable', 29, 'no_answer', 57_500, undefined],
   ] as const)(
     'wait_for_s %d, %s before, opens: %s → %s after %d probes (last %s), returning at t0 + %d ms',
     async (waitForS, before, opensAfterMs, state, attempts, lastOutcome, returnsAt, timeToAnswer) => {
@@ -621,6 +664,9 @@ describe('LanService.wake — the closing probe when the window ends', () => {
         kind: 'sent',
         state,
         probe: { address: '192.0.2.50', port: 22, attempts, last_outcome: lastOutcome },
+        ...(lastOutcome !== 'open' && {
+          probeFailure: lastOutcome === 'no_answer' ? 'timeout' : 'refused',
+        }),
         ...(timeToAnswer !== undefined && { timeToAnswerMs: timeToAnswer }),
       });
       expect(clock.now()).toBe(t0 + returnsAt);
@@ -635,7 +681,7 @@ describe('LanService.wake — the closing probe when the window ends', () => {
       [waitForS, 'silent'] as const,
     ]),
   )(
-    'wait_for_s %d against a %s port: polls every 2 s inside the window, probes once at its end, returns no earlier than the end and within wait_for_s + 3 s',
+    'wait_for_s %d against a %s port: polls every 2 s inside the window, probes once at its end, returns no earlier than the end and within wait_for_s + 4 s',
     async (waitForS, before) => {
       const { result, tcp, clock, t0 } = await wakeAgainst(waitForS, before);
       const deadline = t0 + waitForS * 1000;
@@ -652,10 +698,10 @@ describe('LanService.wake — the closing probe when the window ends', () => {
         },
       });
       expect(clock.now()).toBeGreaterThanOrEqual(deadline);
-      expect(clock.now() - START).toBeLessThanOrEqual(waitForS * 1000 + 2 * PROBE_TIMEOUT_MS);
+      expect(clock.now() - START).toBeLessThanOrEqual(waitForS * 1000 + 4000);
       // The closing probe gets the whole probe timeout, never a clamped one.
       if (before === 'silent') {
-        expect(clock.sleeps.at(-1)).toEqual({ at: deadline, ms: PROBE_TIMEOUT_MS });
+        expect(clock.sleeps.at(-1)).toEqual({ at: deadline, ms: 2500 });
       }
     },
   );

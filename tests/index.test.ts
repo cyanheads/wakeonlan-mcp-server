@@ -74,6 +74,9 @@ describe('createApp options', () => {
     expect(options.resources).toEqual([]);
     expect(options.prompts).toEqual([]);
     expect(options.sessionMode).toBe('stateless');
+    expect(options.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
     expect(typeof options.setup).toBe('function');
     expect(options.teardown).toBeUndefined();
     for (const field of ['description', 'websiteUrl', 'icons'] as const) {
@@ -84,6 +87,7 @@ describe('createApp options', () => {
   it('sends instructions that name every tool', async () => {
     const { options } = await boot();
     expect(typeof options.instructions).toBe('string');
+    expect(options.instructions).toMatch(/wol_check_host.*wait_for_s/);
     for (const tool of [
       'wol_list_hosts',
       'wol_wake_host',

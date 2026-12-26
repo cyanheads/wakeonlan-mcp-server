@@ -10,6 +10,7 @@ import type { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { wolListHosts } from '@/mcp-server/tools/definitions/list-hosts.tool.js';
+import { wolWakeHost } from '@/mcp-server/tools/definitions/wake-host.tool.js';
 import { HostRegistry, initHostRegistry } from '@/services/hosts/host-registry.js';
 import { type HostsConfigDeps, loadHostsConfig } from '@/services/hosts/hosts-config.js';
 import {
@@ -86,6 +87,31 @@ describe('wol_list_hosts — required enrichment through the production contract
     expect(text).toContain(`> ${notice}`);
   });
 
+  it('separates mismatched broadcasts from absent subnets and preserves aliases in a mixed list', async () => {
+    const stale = { ...PROFILES.gpuBox, alias: 'nas._a_', broadcast: '192.0.2.127' };
+    await installHosts([stale, PROFILES.cabin, PROFILES.printer, { ...stale, alias: 'backup' }]);
+    installLanFakes();
+    const { structured, text } = await list();
+    expect(structured.hosts).toMatchObject([
+      {
+        alias: 'nas._a_',
+        broadcast: '192.0.2.127',
+        broadcast_source: 'configured',
+        on_segment: false,
+      },
+      { alias: 'cabin-pc', on_segment: false },
+      { alias: 'printer', on_segment: true },
+      { alias: 'backup', on_segment: false },
+    ]);
+    const notice = String(structured.notice);
+    expect(notice).toContain('3 of 4');
+    expect(notice).toMatch(/nas\._a_.*192\.0\.2\.255.*backup.*192\.0\.2\.255/);
+    expect(notice).toMatch(/remove.*restart.*VPN/i);
+    expect(notice).toContain('1 other');
+    expect(text).toContain(notice);
+    expect(parseMarkdown(text).quotedLines.join(' ')).toContain('nas._a_');
+  });
+
   it('passes the enrichment parse on every notice path: none, zero hosts, all on, all off', async () => {
     const cases = [
       { profiles: [], notice: true },
@@ -104,6 +130,29 @@ describe('wol_list_hosts — required enrichment through the production contract
 });
 
 describe('wol_list_hosts — hosts', () => {
+  it('lists the same narrow subnet that the wake socket binds and sends on', async () => {
+    await installHosts([PROFILES.gpuBox]);
+    const fakes = installLanFakes({
+      interfaces: {
+        vpn: [v4('192.0.5.1', '255.255.0.0', '192.0.5.1/16')],
+        lan: [v4('192.0.2.10', '255.255.255.0', '192.0.2.10/24')],
+      },
+    });
+    const { structured, text } = await list();
+    const destination = { interface: 'lan', local_address: '192.0.2.10', broadcast: '192.0.2.255' };
+    expect(structured.hosts).toMatchObject([destination]);
+    expect(text).toContain('lan (192.0.2.10)');
+    const result = await runToolContract(wolWakeHost, { alias: 'GPU-BOX', wait_for_s: 0 });
+    expect(result.structuredContent).toMatchObject(destination);
+    expect(contentText(result)).toContain('192.0.2.255');
+    expect(fakes.udp.only.calls).toContainEqual({ op: 'bind', address: '192.0.2.10', port: 0 });
+    expect(fakes.udp.only.sends.map((send) => send.address)).toEqual([
+      '192.0.2.255',
+      '192.0.2.255',
+      '192.0.2.255',
+    ]);
+  });
+
   it('reports every profile in config order with its effective broadcast and segment status', async () => {
     await installHosts([
       PROFILES.gpuBox,

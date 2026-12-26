@@ -8,7 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getHostRegistry } from '@/services/hosts/host-registry.js';
 import { getLanService } from '@/services/lan/lan-service.js';
-import { aliasSpan, blockquote, flattenLine } from '../text.js';
+import { aliasSpan, BROADCAST_RECOVERY, blockquote, flattenLine } from '../text.js';
 
 const SOURCE_LABELS = {
   file: 'WOL_HOSTS_FILE',
@@ -19,7 +19,7 @@ const SOURCE_LABELS = {
 export const wolListHosts = tool('wol_list_hosts', {
   title: 'List Hosts',
   description:
-    "List the host profiles the operator configured: alias, description, MAC, address, broadcast address, ports, and whether this machine is attached to each host's subnet (a wake is only possible when it is). The aliases here are the input to wol_wake_host and wol_check_host. Nothing is sent or probed, so on_segment says nothing about whether a host is up; wol_check_host answers that. SecureOn passwords are never shown.",
+    "List the operator's host profiles with alias, description, MAC, address, broadcast address, ports, and whether a local interface matches the broadcast. Pass the aliases to wol_wake_host or wol_check_host. Nothing is sent or probed, so on_segment says nothing about whether a host is up. Use wol_check_host to check reachability. SecureOn passwords are never shown.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   auth: ['wol:read'],
   input: z.object({}),
@@ -58,7 +58,7 @@ export const wolListHosts = tool('wol_list_hosts', {
             on_segment: z
               .boolean()
               .describe(
-                "Whether this machine is attached to the host's subnet; wol_wake_host refuses the host when false.",
+                'False when no local interface matches the configured broadcast or no broadcast can be derived. wol_wake_host refuses the host when false. A match alone cannot confirm delivery.',
               ),
             interface: z
               .string()
@@ -92,15 +92,25 @@ export const wolListHosts = tool('wol_list_hosts', {
     notice: z
       .string()
       .optional()
-      .describe('Setup guidance when no hosts are configured, or a count of off-subnet hosts.'),
+      .describe(
+        'Setup guidance for an empty list or a count of hosts without a usable broadcast, with suggested corrections when available.',
+      ),
   },
 
   handler(_input, ctx) {
     const registry = getHostRegistry();
     const lan = getLanService();
 
+    const corrections: string[] = [];
+    let offSegment = 0;
     const hosts = registry.profiles.map((profile) => {
       const segment = lan.resolveSegment(profile);
+      if (!segment.ok) {
+        offSegment++;
+        if (segment.expected) {
+          corrections.push(`${aliasSpan(profile.alias)} → ${segment.expected.broadcast}`);
+        }
+      }
       return {
         alias: profile.alias,
         ...(profile.description !== undefined && { description: profile.description }),
@@ -117,14 +127,22 @@ export const wolListHosts = tool('wol_list_hosts', {
     });
 
     ctx.enrich.total(hosts.length);
-    const offSegment = hosts.filter((h) => !h.on_segment).length;
     if (hosts.length === 0) {
       ctx.enrich.notice(
         'No host profiles are configured. Set WOL_HOSTS_FILE to a hosts file path (or WOL_HOSTS to an inline JSON array) and restart the server; call wol_list_reference with topic host-profiles for the format.',
       );
+    } else if (corrections.length > 0) {
+      const others = offSegment - corrections.length;
+      const remainder =
+        others > 0
+          ? ` For ${others} other ${others === 1 ? 'profile' : 'profiles'}, no local broadcast could be matched or derived. See wol_list_reference topic sender-environment.`
+          : '';
+      ctx.enrich.notice(
+        `wol_wake_host cannot send to ${offSegment} of ${hosts.length} hosts. These profiles have a mismatched broadcast. The local subnets suggest ${corrections.join(', ')}. ${BROADCAST_RECOVERY}${remainder} wol_check_host still works for any host with an address.`,
+      );
     } else if (offSegment > 0) {
       ctx.enrich.notice(
-        `${offSegment} of ${hosts.length} hosts are not on a subnet this machine is attached to; wol_wake_host refuses them until the server runs on that LAN or the profile's broadcast is corrected. wol_check_host still works for any host with an address, and wol_list_reference with topic sender-environment covers the WSL2, VPN, and container setups that cause this.`,
+        `${offSegment} of ${hosts.length} hosts have no matching local broadcast; wol_wake_host refuses them until the server runs on that LAN or the profile's broadcast is corrected. wol_check_host still works for any host with an address, and wol_list_reference with topic sender-environment covers the WSL2, VPN, and container setups that cause this.`,
       );
     }
     ctx.log.info('Listed host profiles', { total: hosts.length, offSegment });
