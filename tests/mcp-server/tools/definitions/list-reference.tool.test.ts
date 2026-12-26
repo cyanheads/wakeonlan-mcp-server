@@ -75,7 +75,15 @@ describe('wol_list_reference — content covers what the design requires', () =>
     ],
     [
       'prerequisites',
-      ['ErP', 'Wake on Magic Packet', 'Wake-on: g', 'WakeOnLan=magic', 'sopass', 'womp'],
+      [
+        'ErP',
+        'Wake on Magic Packet',
+        'Wake-on: g',
+        'ethtool -s <interface> wol g`',
+        'WakeOnLan=magic',
+        'sopass',
+        'womp',
+      ],
     ],
     ['sleep-states', ['S0', 'S3', 'S4', 'S5', 'G3', 'Fast Startup']],
     [
@@ -86,16 +94,52 @@ describe('wol_list_reference — content covers what the design requires', () =>
       'sender-environment',
       ['Local Network', 'TN3179', 'launchd', 'WSL2', 'off_segment', 'bridge', 'VPN'],
     ],
+    ['sender-environment', ['overlap', 'on_segment: true', 'virtual network']],
+    ['host-profiles', ['unverified', 'wol_check_host fails', '3389', '445']],
+    ['prerequisites', ['reset at reboot']],
     ['host-profiles', ['WOL_HOSTS_FILE', 'WOL_HOSTS', '~/', 'restart', 'regular file', '1 MiB']],
+    [
+      'prerequisites',
+      ['Supports Wake-on', 'wol gs sopass <password>', 'WakeOnLanPassword=', 'WakeOnLan=secureon'],
+    ],
+    ['prerequisites', ['wol_check_host', 'TCP SYN', 'Sleep Proxy', 'advertised service']],
+    ['host-profiles', ['four decimal octets', 'leading zeros', '0x', 'final label']],
+    ['host-profiles', ['listening', 'firewall', 'active network profile']],
+    ['troubleshooting', ['expected_broadcast', 'remove', 'restart', 'VPN']],
+    [
+      'troubleshooting',
+      [
+        'tcpdump',
+        'udp.dstport == 9',
+        'wol_port',
+        'three datagrams',
+        '16 times',
+        'SecureOn',
+        'private',
+        'VLAN',
+        'access point isolation',
+        'during sleep',
+      ],
+    ],
+    ['troubleshooting', ['no_answer', 'firewall', 'active network profile', 'filtering', '.local']],
   ];
 
-  it.each(MUST_COVER)('%s names its required facts', (topic, facts) => {
-    for (const fact of facts) expect(REFERENCE[topic].content).toContain(fact);
+  it.each(MUST_COVER)('%s covers %j on both surfaces', async (topic, facts) => {
+    const result = await runToolContract(wolListReference, { topic });
+    for (const fact of facts) {
+      expect(result.structuredContent).toMatchObject({ content: expect.stringContaining(fact) });
+      expect(contentText(result)).toContain(fact);
+    }
   });
 
-  it('troubleshooting is an ordered 1–9 checklist', () => {
+  it('checks packet arrival between subnet selection and the sleeping link', () => {
     const text = REFERENCE.troubleshooting.content;
-    for (let step = 1; step <= 9; step++) expect(text).toMatch(new RegExp(`^${step}\\. `, 'm'));
+    const steps = text.split('\n').filter((line) => /^\d+\. /.test(line));
+    expect(steps.map((line) => Number.parseInt(line, 10))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(steps[1]).toContain('on_segment');
+    expect(steps[2]).toContain('wol_wake_host');
+    expect(steps[2]).toContain('awake');
+    expect(steps[3]).toContain('link light');
   });
 
   it.each([
